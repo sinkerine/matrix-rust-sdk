@@ -14,7 +14,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use eyeball::{ObservableWriteGuard, SharedObservable, Subscriber};
@@ -30,8 +33,17 @@ use matrix_sdk::{
     room::ListThreadsOptions,
     task_monitor::BackgroundTaskHandle,
 };
-use matrix_sdk_common::serde_helpers::extract_thread_root;
-use ruma::{MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId};
+use matrix_sdk_common::{
+    deserialized_responses::ThreadSummary, serde_helpers::extract_thread_root,
+};
+use ruma::{
+    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId,
+    events::{
+        AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
+        room::message::Relation,
+    },
+    serde::Raw,
+};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, trace, warn};
 
@@ -161,6 +173,11 @@ pub struct ThreadListService {
     /// The current list of thread items.
     items: Arc<Mutex<ObservableVector<ThreadListItem>>>,
 
+    /// Whether a page has been loaded since creation or the last reset. Live
+    /// updates only add threads to a loaded list, so that the first page is
+    /// not mistaken for already loaded.
+    first_page_loaded: Arc<AtomicBool>,
+
     /// Handle to the background task listening for event cache updates.
     /// Dropping this aborts the task.
     _event_cache_task: BackgroundTaskHandle,
@@ -175,6 +192,7 @@ impl ThreadListService {
     pub fn new(room: Room) -> Self {
         let items: Arc<Mutex<ObservableVector<ThreadListItem>>> =
             Arc::new(Mutex::new(ObservableVector::new()));
+        let first_page_loaded = Arc::new(AtomicBool::new(false));
 
         let client = room.client();
 
@@ -183,6 +201,7 @@ impl ThreadListService {
             .spawn_infinite_task("thread_list_service::event_cache_listener", {
                 let room = room.clone();
                 let items = items.clone();
+                let first_page_loaded = first_page_loaded.clone();
                 let client = client.clone();
 
                 async move {
@@ -195,7 +214,13 @@ impl ThreadListService {
                     {
                         trace!("ThreadListService: event cache listener started");
 
-                        Self::event_cache_listener_loop(&room, &mut subscriber, items).await;
+                        Self::event_cache_listener_loop(
+                            &room,
+                            &mut subscriber,
+                            items,
+                            first_page_loaded,
+                        )
+                        .await;
                     } else {
                         error!(
                             "ThreadListService: failed to subscribe to room event cache, \
@@ -213,6 +238,7 @@ impl ThreadListService {
                 end_reached: false,
             }),
             items,
+            first_page_loaded,
             _event_cache_task: event_cache_task,
         }
     }
@@ -287,6 +313,7 @@ impl ThreadListService {
                 };
 
                 let end_reached = thread_list.prev_batch_token.is_none();
+                self.first_page_loaded.store(true, Ordering::Release);
 
                 // Merge the page without duplicating roots or replacing newer
                 // live state.
@@ -335,6 +362,7 @@ impl ThreadListService {
         let mut pagination_token = self.token.lock().await;
         *pagination_token = PaginationToken::None;
 
+        self.first_page_loaded.store(false, Ordering::Release);
         self.items.lock().clear();
 
         self.pagination_state.set(ThreadListPaginationState::Idle { end_reached: false });
@@ -400,7 +428,13 @@ impl ThreadListService {
         let is_own = room.own_user_id() == sender;
         let sender_profile =
             TimelineDetails::from_initial_value(Profile::load(room, &sender).await);
-        let content = TimelineItemContent::from_event(room, timeline_event).await;
+        let edit_content = edit_content(timeline_event.raw());
+        let content = match TimelineItemContent::from_event(room, timeline_event).await {
+            Some(content) => Some(content),
+            // A thread summary's latest reply may be an edit: show the edited
+            // content, as the timeline's thread summary does.
+            None => edit_content,
+        };
         Some(ThreadListItemEvent { event_id, timestamp, sender, is_own, sender_profile, content })
     }
 
@@ -412,6 +446,7 @@ impl ThreadListService {
         room: &Room,
         subscriber: &mut EventCacheSubscriber<RoomEventCacheUpdate>,
         items: Arc<Mutex<ObservableVector<ThreadListItem>>>,
+        first_page_loaded: Arc<AtomicBool>,
     ) {
         use tokio::sync::broadcast::error::RecvError;
 
@@ -427,21 +462,38 @@ impl ThreadListService {
                     break;
                 }
                 Err(RecvError::Lagged(n)) => {
-                    warn!("ThreadListService: lagged behind {n} event cache updates");
+                    // Skipped updates may have carried new replies or thread
+                    // summaries: resynchronise the newest threads.
+                    warn!("ThreadListService: lagged behind {n} event cache updates, refreshing");
+                    if first_page_loaded.load(Ordering::Acquire) {
+                        Self::refresh_head(room, &items).await;
+                    }
                     continue;
                 }
             };
 
-            let new_events =
-                if let RoomEventCacheUpdate::UpdateTimelineEvents(timeline_diffs) = update {
-                    if matches!(&timeline_diffs.origin, EventsOrigin::Sync) {
-                        Self::collect_events_from_diffs(timeline_diffs.diffs)
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
+            let new_events = match update {
+                RoomEventCacheUpdate::UpdateTimelineEvents(timeline_diffs)
+                    if matches!(&timeline_diffs.origin, EventsOrigin::Sync) =>
+                {
+                    Self::collect_events_from_diffs(timeline_diffs.diffs)
+                }
+                RoomEventCacheUpdate::UpdateThreadSummary { thread_root, thread_summary } => {
+                    // The event cache recomputed the summary from the thread's
+                    // own events, including edits and replies that the room
+                    // diffs do not describe: this is what the timeline shows.
+                    Self::apply_thread_summary(
+                        room,
+                        &items,
+                        first_page_loaded.load(Ordering::Acquire),
+                        thread_root,
+                        thread_summary,
+                    )
+                    .await;
+                    continue;
+                }
+                _ => continue,
+            };
             let mut new_replies = HashMap::<OwnedEventId, (ThreadListItemEvent, u32)>::new();
             for event in new_events {
                 let Some(thread_root) = extract_thread_root(event.raw()) else { continue };
@@ -563,7 +615,7 @@ impl ThreadListService {
                                     let bumped = guard.remove(index);
                                     guard.insert(0, bumped);
                                 }
-                            } else {
+                            } else if first_page_loaded.load(Ordering::Acquire) {
                                 guard.insert(0, refreshed_item);
                             }
                             refreshed_roots.push(thread_root.clone());
@@ -577,6 +629,108 @@ impl ThreadListService {
                     }
                 }
             }
+        }
+    }
+
+    /// Applies a thread summary computed by the event cache to the list.
+    ///
+    /// The summary's latest reply replaces the item's latest event when it is
+    /// newer. A thread whose latest reply changed, or that was not listed yet,
+    /// moves to the top. Missing threads are only added to a loaded list.
+    async fn apply_thread_summary(
+        room: &Room,
+        items: &Mutex<ObservableVector<ThreadListItem>>,
+        can_insert: bool,
+        thread_root: OwnedEventId,
+        thread_summary: ThreadSummary,
+    ) {
+        let is_listed = items.lock().iter().any(|item| item.root_event.event_id == thread_root);
+        if !is_listed && !can_insert {
+            return;
+        }
+
+        let latest_event = match &thread_summary.latest_reply {
+            Some(latest_reply) => match room.load_or_fetch_event(latest_reply, None).await {
+                Ok(event) => Self::build_event(room, event).await,
+                Err(err) => {
+                    warn!("ThreadListService: failed to load latest thread reply: {err}");
+                    None
+                }
+            },
+            None => None,
+        };
+
+        let root_event = if is_listed {
+            None
+        } else {
+            match room.load_or_fetch_event(&thread_root, None).await {
+                Ok(event) => Self::build_event(room, event).await,
+                Err(err) => {
+                    warn!("ThreadListService: failed to load thread root: {err}");
+                    return;
+                }
+            }
+        };
+
+        let mut guard = items.lock();
+        match guard.iter().position(|item| item.root_event.event_id == thread_root) {
+            Some(index) => {
+                let mut updated = guard[index].clone();
+                let latest_changed = latest_event.as_ref().is_some_and(|new| {
+                    updated.latest_event.as_ref().is_none_or(|current| {
+                        current.event_id != new.event_id && current.timestamp <= new.timestamp
+                    })
+                });
+                if latest_changed {
+                    updated.latest_event = latest_event;
+                }
+                // The event cache only counts the replies it stores, which can
+                // be fewer than the server's bundled count.
+                updated.num_replies = updated.num_replies.max(thread_summary.num_replies);
+                guard.set(index, updated);
+                if latest_changed && index != 0 {
+                    let bumped = guard.remove(index);
+                    guard.insert(0, bumped);
+                }
+            }
+            None => {
+                let Some(root_event) = root_event else { return };
+                guard.insert(
+                    0,
+                    ThreadListItem {
+                        root_event,
+                        latest_event,
+                        num_replies: thread_summary.num_replies,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Re-fetches the newest page of threads and moves its threads to the top
+    /// of the list, keeping the server's order.
+    async fn refresh_head(room: &Room, items: &Mutex<ObservableVector<ThreadListItem>>) {
+        let roots = match room.list_threads(ListThreadsOptions::default()).await {
+            Ok(roots) => roots,
+            Err(err) => {
+                warn!("ThreadListService: failed to refresh the newest threads: {err}");
+                return;
+            }
+        };
+        let refreshed =
+            join_all(roots.chunk.into_iter().map(|root| Self::build_thread_list_item(room, root)))
+                .await;
+
+        let mut guard = items.lock();
+        // Insert the oldest first so that the newest ends up at the top.
+        for refreshed_item in refreshed.into_iter().flatten().rev() {
+            if let Some(index) = guard
+                .iter()
+                .position(|item| item.root_event.event_id == refreshed_item.root_event.event_id)
+            {
+                guard.remove(index);
+            }
+            guard.insert(0, refreshed_item);
         }
     }
 
@@ -607,6 +761,21 @@ impl ThreadListService {
     }
 }
 
+/// The new content of a message edit, if `event` is one.
+fn edit_content(event: &Raw<AnySyncTimelineEvent>) -> Option<TimelineItemContent> {
+    let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+        SyncMessageLikeEvent::Original(event),
+    )) = event.deserialize().ok()?
+    else {
+        return None;
+    };
+    let Some(Relation::Replacement(replacement)) = event.content.relates_to else {
+        return None;
+    };
+    let new_content = replacement.new_content;
+    Some(TimelineItemContent::message(new_content.msgtype, new_content.mentions, None, None, None))
+}
+
 /// A structure wrapping a Thread List endpoint response i.e.
 /// [`ThreadListItem`]s and the current pagination token.
 #[derive(Clone, Debug)]
@@ -633,7 +802,7 @@ mod tests {
                 encrypted::{
                     EncryptedEventScheme, MegolmV1AesSha2ContentInit, RoomEncryptedEventContent,
                 },
-                message::RedactedRoomMessageEventContent,
+                message::{MessageType, RedactedRoomMessageEventContent},
             },
         },
         room_id,
@@ -819,7 +988,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn test_live_reply_bumps_loaded_thread_and_ignores_backfill() {
+    async fn test_live_reply_bumps_loaded_thread_and_keeps_newest_latest_event() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
         let room_id = room_id!("!a:b.c");
@@ -893,7 +1062,8 @@ mod tests {
 
         let items = service.items();
         assert_eq!(items[0].latest_event.as_ref().unwrap().event_id, reply_id);
-        assert_eq!(items[0].num_replies, 1);
+        // The older reply is still counted.
+        assert_eq!(items[0].num_replies, 2);
         server.verify_and_reset().await;
     }
 
@@ -947,6 +1117,140 @@ mod tests {
         assert_eq!(items[0].latest_event.as_ref().unwrap().event_id, reply_id);
         assert_eq!(items[0].num_replies, 1);
         server.verify_and_reset().await;
+    }
+
+    #[async_test]
+    async fn test_thread_summary_inserts_thread_missing_from_server_list() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!a:b.c");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@alice:b.c"));
+        let root_id = event_id!("$root");
+        let reply_id = event_id!("$reply");
+
+        // The server's thread list does not know the new thread yet.
+        server.mock_room_threads().ok(vec![], None).mount().await;
+        let room = server.sync_joined_room(&client, room_id).await;
+        let service = ThreadListService::new(room);
+        service.paginate().await.expect("initial page failed");
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(
+                        f.text_msg("Root").server_ts(1).event_id(root_id).into_raw_sync(),
+                    )
+                    .add_timeline_event(
+                        f.text_msg("Reply")
+                            .server_ts(2)
+                            .in_thread(root_id, root_id)
+                            .event_id(reply_id)
+                            .into_raw_sync(),
+                    ),
+            )
+            .await;
+        sleep(Duration::from_millis(300)).await;
+
+        let items = service.items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].root_event.event_id, root_id);
+        assert_eq!(items[0].latest_event.as_ref().unwrap().event_id, reply_id);
+        assert_eq!(items[0].num_replies, 1);
+    }
+
+    #[async_test]
+    async fn test_thread_summary_does_not_fill_an_unloaded_list() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!a:b.c");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@alice:b.c"));
+        let root_id = event_id!("$root");
+
+        server.mock_room_threads().ok(vec![], None).mount().await;
+        let room = server.sync_joined_room(&client, room_id).await;
+        let service = ThreadListService::new(room);
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(
+                        f.text_msg("Root").server_ts(1).event_id(root_id).into_raw_sync(),
+                    )
+                    .add_timeline_event(
+                        f.text_msg("Reply")
+                            .server_ts(2)
+                            .in_thread(root_id, root_id)
+                            .event_id(event_id!("$reply"))
+                            .into_raw_sync(),
+                    ),
+            )
+            .await;
+        sleep(Duration::from_millis(300)).await;
+
+        // Consumers load the first page when the list is empty.
+        assert!(service.items().is_empty());
+    }
+
+    #[async_test]
+    async fn test_thread_summary_shows_edited_latest_reply() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!a:b.c");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@alice:b.c"));
+        let root_id = event_id!("$root");
+        let reply_id = event_id!("$reply");
+        let edit_id = event_id!("$edit");
+
+        server.mock_room_threads().ok(vec![], None).mount().await;
+        let room = server.sync_joined_room(&client, room_id).await;
+        let service = ThreadListService::new(room);
+        service.paginate().await.expect("initial page failed");
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(
+                        f.text_msg("Root").server_ts(1).event_id(root_id).into_raw_sync(),
+                    )
+                    .add_timeline_event(
+                        f.text_msg("Working")
+                            .server_ts(2)
+                            .in_thread(root_id, root_id)
+                            .event_id(reply_id)
+                            .into_raw_sync(),
+                    ),
+            )
+            .await;
+        sleep(Duration::from_millis(300)).await;
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_timeline_event(
+                    f.text_msg("* Done")
+                        .server_ts(3)
+                        .edit(reply_id, MessageType::text_plain("Done").into())
+                        .event_id(edit_id)
+                        .into_raw_sync(),
+                ),
+            )
+            .await;
+        sleep(Duration::from_millis(300)).await;
+
+        let items = service.items();
+        assert_eq!(items.len(), 1);
+        let latest = items[0].latest_event.as_ref().expect("should have latest_event");
+        assert_eq!(latest.event_id, edit_id);
+        assert_matches!(
+            &latest.content,
+            Some(TimelineItemContent::MsgLike(MsgLikeContent {
+                kind: MsgLikeKind::Message(message),
+                ..
+            })) => assert_eq!(message.body(), "Done")
+        );
     }
 
     #[async_test]
